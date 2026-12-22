@@ -37,37 +37,87 @@ or the mupdf build fails on a missing `brotli/encode.h`.
 
 ## Install
 
-The installed copy is `/Applications/sioyek.app`. Replacing it:
+The installed copy is `/Applications/sioyek.app`. Use the in-repo install
+script from the repository root:
 
 ```
-trash -- /Applications/sioyek.app          # keep the old bundle recoverable
-cp -R build/sioyek.app /Applications/
-macos-local-signing codesign "Sioyek Local Signing" --force --deep /Applications/sioyek.app
+./scripts/install_mac.sh
 ```
 
-- Signing uses a stable self-signed certificate from
-  [macos-local-signing](https://github.com/NightMachinery/macos-local-signing).
-  An ad hoc signature (`codesign --sign -`) identifies the app by the hash of
+To build and install in one step, pass `SIOYEK_INSTALL_P=y`:
+
+```
+SIOYEK_BUILD_INCREMENTAL_P=y SIOYEK_NIGHT_P=y SIOYEK_INSTALL_P=y MAKE_PARALLEL=8 ./build_mac.sh
+```
+
+What `scripts/install_mac.sh` does:
+
+1. Checks that no source files under `pdf_viewer/` are newer than
+   `build/sioyek.app/Contents/MacOS/sioyek` (pass `--allow-stale-build` to
+   override).
+2. Moves `/Applications/sioyek.app` to Trash (`trash`, falling back to
+   `rm -rf`) and copies `build/sioyek.app` into `/Applications/sioyek.app`.
+3. Signs `/Applications/sioyek.app` with `Sioyek Local Signing` via
+   [macos-local-signing](https://github.com/NightMachinery/macos-local-signing)
+   (falling back to ad-hoc `codesign --force --deep --sign -` if the identity
+   is not ready).
+4. Refreshes LaunchServices (`lsregister -f /Applications/sioyek.app`) and
+   unregisters `build/sioyek.app` so only `/Applications/sioyek.app` handles
+   `info.sioyek.sioyek` and `sioyek://`.
+5. Quits any running Sioyek cleanly via AppleEvent
+   (`osascript -e 'tell application id "info.sioyek.sioyek" to quit'`), waits
+   for exit, and launches `/Applications/sioyek.app` in the background with
+   `open -g -a /Applications/sioyek.app` (pass `--no-restart` to skip). Because
+   neither step takes focus, no screen lock is needed.
+6. Verifies Mach-O `LC_UUID` parity between `build/sioyek.app` and
+   `/Applications/sioyek.app`, bundle resource parity (`Info.plist`,
+   `keys.config`, `prefs.config`), `codesign --verify --deep --strict`,
+   LaunchServices resolution, and that every running `sioyek` PID maps the
+   installed binary's inode.
+
+Notes on signing and bundle layout:
+
+- An ad hoc signature (`codesign --sign -`) identifies the app by the hash of
   that one build, so every rebuild loses macOS privacy grants such as folder
   access. The certificate signature identifies it by bundle id and
   certificate, which survive rebuilds. Create the identity once per Mac, at
   its screen (it shows one password dialog):
-  `macos-local-signing ensure "Sioyek Local Signing"`. Without it, fall back
-  to `codesign --force --deep --sign - /Applications/sioyek.app`.
-- The bundle is owned by the current user, so neither needs `sudo`.
+  `macos-local-signing ensure "Sioyek Local Signing"`.
+- The bundle is owned by the current user, so neither copy nor signing needs
+  `sudo`.
 - Some signature is required, or macOS refuses to launch the freshly copied
   binary.
 - Add nothing to the bundle after signing: an added file breaks the seal
   (`codesign --verify --deep --strict` reports "a sealed resource is missing
   or invalid"). Older layouts kept `*.db` files in `Contents/MacOS/`; sioyek
   on macOS now reads them only from `~/Library/Application Support/sioyek/`.
-- A running sioyek keeps executing the old binary. Quit and relaunch it to
-  pick up the new build.
+- A running sioyek keeps executing the old binary until restarted.
 
-The same steps exist as the `build-sioyek` shell function in the
-developer's dotfiles.
+The `build-sioyek` shell function in the developer's dotfiles runs
+`build_mac.sh` and delegates install, signing, restart, and verification to
+`scripts/install_mac.sh`.
 
 ## Sanity checks after installing
+
+Run the read-only verification mode from the repository root (optionally
+checking for a specific command such as `copy_file_path`):
+
+```
+./scripts/install_mac.sh --check --expect-command copy_file_path
+```
+
+If a configured command is missing from the command palette, check both
+executables from the repository root. Building leaves the installed app
+unchanged. If only the first check finds the command (for example
+`copy_file_path`), run `./scripts/install_mac.sh` before changing any key
+bindings:
+
+```
+strings build/sioyek.app/Contents/MacOS/sioyek | grep -Fx copy_file_path
+strings /Applications/sioyek.app/Contents/MacOS/sioyek | grep -Fx copy_file_path
+```
+
+Manual checks (covered automatically by `./scripts/install_mac.sh --check`):
 
 ```
 codesign -dvv /Applications/sioyek.app 2>&1 | grep Authority  # Authority=Sioyek Local Signing
@@ -75,9 +125,9 @@ codesign --verify --deep --strict /Applications/sioyek.app   # no output when th
 grep -c file_selector_extensions /Applications/sioyek.app/Contents/Resources/prefs.config
 ```
 
-With `SIOYEK_NIGHT_P=y`, also check that `sioyek://` links reach this
-bundle; the Testing section of [url-scheme.md](url-scheme.md) has the
-command, and the `lsregister` call to fix it.
+With `SIOYEK_NIGHT_P=y`, `scripts/install_mac.sh --check` also verifies that
+`sioyek://` links reach `/Applications/sioyek.app`; see the Testing section of
+[url-scheme.md](url-scheme.md) for manual link tests.
 
 ## User configuration
 

@@ -83,4 +83,19 @@ if test -z "${incremental_p}" ; then
   macdeployqt build/sioyek.app -dmg
   codesign --force --deep --sign - build/sioyek.app
   zip -r sioyek-release-mac.zip build/sioyek.dmg
+elif [[ -z "${GITHUB_ACTIONS:-}" ]]; then
+  if [[ -n "${SIOYEK_INSTALL_P:-}" ]]; then
+    bash "$(dirname "$0")/scripts/install_mac.sh"
+  else
+    build_uuid="$(otool -l build/sioyek.app/Contents/MacOS/sioyek | awk '/cmd LC_UUID/{found=1} found && /uuid / && !seen {print $2; seen=1}')"
+    installed_uuid=""
+    if [[ -x /Applications/sioyek.app/Contents/MacOS/sioyek ]]; then
+      installed_uuid="$(otool -l /Applications/sioyek.app/Contents/MacOS/sioyek | awk '/cmd LC_UUID/{found=1} found && /uuid / && !seen {print $2; seen=1}')"
+    fi
+    if [[ "${build_uuid}" != "${installed_uuid}" ]]; then
+      echo ""
+      echo "NOTE: build/sioyek.app is NOT installed yet (/Applications/sioyek.app has a different build)."
+      echo "Run ./scripts/install_mac.sh to install, sign, restart in the background, and verify."
+    fi
+  fi
 fi
