@@ -120,7 +120,57 @@ check_source_freshness() {
     fi
 }
 
+validate_bundle_path() {
+    local label="$1" path="$2" must_exist="$3"
+
+    if [[ -z "${path}" || "${path}" != /* || "${path}" == "/" ]]; then
+        echo "error: ${label} must be a non-root absolute path: '${path}'" >&2
+        exit 1
+    fi
+    case "/${path}/" in
+        */../*)
+            echo "error: ${label} must not contain '..' segments: '${path}'" >&2
+            exit 1
+            ;;
+    esac
+
+    local base base_lc
+    base="$(basename "${path}")"
+    base_lc="$(printf '%s' "${base}" | tr '[:upper:]' '[:lower:]')"
+    if [[ "${base_lc}" != "sioyek.app" ]]; then
+        echo "error: ${label} must end in sioyek.app: '${path}'" >&2
+        exit 1
+    fi
+
+    if [[ -L "${path}" ]]; then
+        echo "error: ${label} must not be a symlink: '${path}'" >&2
+        exit 1
+    fi
+
+    if [[ -e "${path}" ]]; then
+        if [[ ! -d "${path}" ]]; then
+            echo "error: ${label} exists but is not a directory: '${path}'" >&2
+            exit 1
+        fi
+        local plist="${path}/Contents/Info.plist"
+        local actual_id=""
+        if [[ -f "${plist}" ]]; then
+            actual_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${plist}" 2>/dev/null || true)"
+        fi
+        if [[ "${actual_id}" != "${BUNDLE_ID}" || ! -f "${path}/Contents/MacOS/sioyek" ]]; then
+            echo "error: ${label} is not a valid ${BUNDLE_ID} app bundle: '${path}' (CFBundleIdentifier='${actual_id:-<missing>}')" >&2
+            exit 1
+        fi
+    elif [[ "${must_exist}" -eq 1 ]]; then
+        echo "error: ${label} does not exist: '${path}'" >&2
+        exit 1
+    fi
+}
+
 install_and_sign() {
+    validate_bundle_path "BUILD_APP" "${BUILD_APP}" 1
+    validate_bundle_path "INSTALL_APP" "${INSTALL_APP}" 0
+
     if [[ ! -x "${BUILD_BIN}" ]]; then
         echo "error: built binary not found: ${BUILD_BIN}" >&2
         echo "Build first: SIOYEK_BUILD_INCREMENTAL_P=y SIOYEK_NIGHT_P=y MAKE_PARALLEL=8 ./build_mac.sh" >&2
@@ -130,10 +180,15 @@ install_and_sign() {
     check_source_freshness
 
     if [[ -e "${INSTALL_APP}" ]]; then
-        if command -v trash >/dev/null 2>&1; then
-            trash "${INSTALL_APP}"
-        else
-            rm -rf "${INSTALL_APP}"
+        if ! command -v trash >/dev/null 2>&1; then
+            echo "error: 'trash' command is not available; refusing to delete ${INSTALL_APP} with rm -rf." >&2
+            echo "Install trash-cli or move ${INSTALL_APP} aside manually, then re-run." >&2
+            exit 1
+        fi
+        trash "${INSTALL_APP}"
+        if [[ -e "${INSTALL_APP}" ]]; then
+            echo "error: failed to move existing ${INSTALL_APP} to Trash." >&2
+            exit 1
         fi
     fi
 
@@ -211,6 +266,9 @@ restart_app() {
 
 verify_install() {
     local failures=0
+
+    validate_bundle_path "BUILD_APP" "${BUILD_APP}" 1
+    validate_bundle_path "INSTALL_APP" "${INSTALL_APP}" 1
 
     if [[ ! -x "${BUILD_BIN}" ]]; then
         echo "FAIL: built binary missing: ${BUILD_BIN}" >&2

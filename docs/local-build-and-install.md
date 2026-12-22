@@ -55,8 +55,11 @@ What `scripts/install_mac.sh` does:
 1. Checks that no source files under `pdf_viewer/` are newer than
    `build/sioyek.app/Contents/MacOS/sioyek` (pass `--allow-stale-build` to
    override).
-2. Moves `/Applications/sioyek.app` to Trash (`trash`, falling back to
-   `rm -rf`) and copies `build/sioyek.app` into `/Applications/sioyek.app`.
+2. Validates that both `build/sioyek.app` and any existing
+   `/Applications/sioyek.app` are real `info.sioyek.sioyek` app bundles, moves
+   `/Applications/sioyek.app` to Trash via `trash` (failing safely if `trash`
+   is unavailable rather than running `rm -rf`), and copies `build/sioyek.app`
+   into `/Applications/sioyek.app`.
 3. Signs `/Applications/sioyek.app` with `Sioyek Local Signing` via
    [macos-local-signing](https://github.com/NightMachinery/macos-local-signing)
    (falling back to ad-hoc `codesign --force --deep --sign -` if the identity
