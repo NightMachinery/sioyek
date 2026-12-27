@@ -352,7 +352,8 @@ verify_install() {
     fi
 
     local cmd
-    for cmd in "${EXPECT_COMMANDS[@]}"; do
+    # macOS Bash 3.2 treats empty arrays as unset under nounset.
+    for cmd in ${EXPECT_COMMANDS[@]+"${EXPECT_COMMANDS[@]}"}; do
         if strings "${INSTALL_BIN}" | grep -Fx "${cmd}" >/dev/null; then
             echo "OK: binary contains command '${cmd}'"
         else
