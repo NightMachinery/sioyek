@@ -56,14 +56,15 @@ What `scripts/install_mac.sh` does:
    `build/sioyek.app/Contents/MacOS/sioyek` (pass `--allow-stale-build` to
    override).
 2. Validates that both `build/sioyek.app` and any existing
-   `/Applications/sioyek.app` are real `info.sioyek.sioyek` app bundles, moves
-   `/Applications/sioyek.app` to Trash via `trash` (failing safely if `trash`
-   is unavailable rather than running `rm -rf`), and copies `build/sioyek.app`
-   into `/Applications/sioyek.app`.
-3. Signs `/Applications/sioyek.app` with `Sioyek Local Signing` via
+   `/Applications/sioyek.app` are real `info.sioyek.sioyek` app bundles.
+   Copies the build to a private temporary directory under `/private/tmp`.
+3. Signs the copy with `Sioyek Local Signing` via
    [macos-local-signing](https://github.com/NightMachinery/macos-local-signing)
-   (falling back to ad-hoc `codesign --force --deep --sign -` if the identity
-   is not ready).
+   (ad hoc if unavailable) and verifies the signature. Python 3 calls macOS
+   `renamex_np` to publish the complete bundle atomically. The temporary
+   directory and destination must share a filesystem. Copy, signing and swap
+   failures leave the installed app intact. The installer sends the previous
+   bundle to Trash and cleans up staging before registration or restart.
 4. Refreshes LaunchServices (`lsregister -f /Applications/sioyek.app`) and
    unregisters `build/sioyek.app` so only `/Applications/sioyek.app` handles
    `info.sioyek.sioyek` and `sioyek://`.

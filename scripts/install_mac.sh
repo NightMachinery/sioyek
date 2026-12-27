@@ -167,6 +167,64 @@ validate_bundle_path() {
     fi
 }
 
+exchange_bundle() {
+    # Darwin renamex_np never falls back to copying across filesystems.
+    # After a swap, the old bundle occupies the candidate path.
+    python3 - "${candidate}" "${INSTALL_APP}" <<'PYTHON'
+import ctypes
+import os
+import sys
+
+source, target = map(os.fsencode, sys.argv[1:])
+RENAME_SWAP, RENAME_EXCL = 2, 4
+flags = RENAME_SWAP if os.path.exists(target) else RENAME_EXCL
+if ctypes.CDLL(None, use_errno=True).renamex_np(source, target, flags):
+    error = ctypes.get_errno()
+    raise OSError(error, os.strerror(error), os.fsdecode(target))
+PYTHON
+}
+
+# Scope cleanup to this step, including failures before publication.
+publish_bundle() (
+    local stage candidate candidate_inode=""
+    stage="$(mktemp -d /private/tmp/sioyek-install.XXXXXXXX)"
+    candidate="${stage}/sioyek.app"
+    cleanup_stage() {
+        if [[ -d "${candidate}" && -n "${candidate_inode}" &&
+              "$(file_inode "${candidate}")" != "${candidate_inode}" ]]; then
+            # Never recursively delete the previous installation.
+            if ! trash "${candidate}" || [[ -e "${candidate}" ]]; then
+                if [[ -e "${candidate}" ]]; then
+                    if [[ "$(file_inode "${INSTALL_APP}")" != "${candidate_inode}" ]] ||
+                       ! exchange_bundle; then
+                        echo "error: previous app retained at ${candidate}" >&2
+                        exit 1
+                    fi
+                fi
+                rm -rf -- "${stage}"
+                exit 1
+            fi
+        fi
+        rm -rf -- "${stage}"
+    }
+    trap cleanup_stage EXIT
+    trap 'exit 1' HUP INT TERM
+    cp -R "${BUILD_APP}" "${candidate}"
+    if command -v macos-local-signing >/dev/null 2>&1 &&
+        macos-local-signing ready "${SIGNING_IDENTITY}" >/dev/null 2>&1; then
+        echo "Signing ${candidate} with '${SIGNING_IDENTITY}'..."
+        macos-local-signing codesign "${SIGNING_IDENTITY}" --force --deep "${candidate}"
+    else
+        echo "Warning: '${SIGNING_IDENTITY}' unavailable; falling back to ad-hoc codesign." >&2
+        codesign --force --deep --sign - "${candidate}"
+    fi
+
+    codesign --verify --deep --strict "${candidate}"
+
+    candidate_inode="$(file_inode "${candidate}")"
+    exchange_bundle
+)
+
 install_and_sign() {
     validate_bundle_path "BUILD_APP" "${BUILD_APP}" 1
     validate_bundle_path "INSTALL_APP" "${INSTALL_APP}" 0
@@ -179,29 +237,11 @@ install_and_sign() {
 
     check_source_freshness
 
-    if [[ -e "${INSTALL_APP}" ]]; then
-        if ! command -v trash >/dev/null 2>&1; then
-            echo "error: 'trash' command is not available; refusing to delete ${INSTALL_APP} with rm -rf." >&2
-            echo "Install trash-cli or move ${INSTALL_APP} aside manually, then re-run." >&2
-            exit 1
-        fi
-        trash "${INSTALL_APP}"
-        if [[ -e "${INSTALL_APP}" ]]; then
-            echo "error: failed to move existing ${INSTALL_APP} to Trash." >&2
-            exit 1
-        fi
+    if [[ -e "${INSTALL_APP}" ]] && ! command -v trash >/dev/null; then
+        echo "error: trash is required to retain the previous installation." >&2
+        exit 1
     fi
-
-    cp -R "${BUILD_APP}" "${INSTALL_APP}"
-
-    if command -v macos-local-signing >/dev/null 2>&1 &&
-        macos-local-signing ready "${SIGNING_IDENTITY}" >/dev/null 2>&1; then
-        echo "Signing ${INSTALL_APP} with '${SIGNING_IDENTITY}'..."
-        macos-local-signing codesign "${SIGNING_IDENTITY}" --force --deep "${INSTALL_APP}"
-    else
-        echo "Warning: '${SIGNING_IDENTITY}' unavailable; falling back to ad-hoc codesign." >&2
-        codesign --force --deep --sign - "${INSTALL_APP}"
-    fi
+    publish_bundle
 
     if [[ -x "${LSREGISTER}" ]]; then
         "${LSREGISTER}" -f "${INSTALL_APP}"
@@ -371,6 +411,8 @@ verify_install() {
 
     return "${failures}"
 }
+
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 
 if [[ "${VERIFY_ONLY}" -eq 1 ]]; then
     verify_install
