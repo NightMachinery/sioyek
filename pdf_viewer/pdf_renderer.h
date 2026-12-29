@@ -5,6 +5,8 @@
 #include <mupdf/fitz.h>
 #include <mutex>
 #include <condition_variable>
+#include <atomic>
+#include <cstdint>
 #include <variant>
 #include <unordered_map>
 #include <map>
@@ -107,13 +109,14 @@ class PdfRenderer : public QObject {
     QTimer garbage_collect_timer;
 
     bool* should_quit_pointer = nullptr;
-    bool are_documents_invalidated = false;
+    std::atomic<std::uint64_t> document_invalidation_generation{0};
 
     int num_threads = 0;
 
     std::map<std::wstring, std::string> document_passwords;
 
     fz_context* init_context();
+    void refresh_worker_documents(int thread_index, fz_context* context, std::uint64_t& seen_generation);
     fz_document* get_document_with_path(int thread_index, fz_context* mupdf_context, std::wstring path);
     GLuint try_closest_rendered_page(std::wstring doc_path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height);
     void delete_old_pixmaps(int thread_index, fz_context* mupdf_context);

@@ -338,7 +338,7 @@ void PdfRenderer::delete_old_pages(bool force_all, bool invalidate_all) {
         entries.push_back({response.last_access_time, response_bytes(response), response.pending,
                            response.request.slice_index >= 0});
     }
-    if (invalidate_all || force_all) are_documents_invalidated = true;
+    if (invalidate_all || force_all) document_invalidation_generation.fetch_add(1, std::memory_order_relaxed);
     auto selected = select_render_cache_evictions(entries, now, CACHE_INVALID_MILIES,
         page_limit, byte_limit, force_all);
     for (size_t index : selected) {
@@ -414,6 +414,7 @@ void PdfRenderer::collect_memory() {
     }
     if (hidden || pressure) trim_render_cache(hidden);
     if (pressure || (hidden && !hidden_store_trimmed)) {
+        document_invalidation_generation.fetch_add(1, std::memory_order_relaxed);
         // Cloned contexts share a store protected by MuPDF's allocation lock.
         fz_empty_store(context_to_clone);
 #ifdef __APPLE__
@@ -443,8 +444,10 @@ void PdfRenderer::collect_memory() {
 void PdfRenderer::run_search(int thread_index)
 {
     fz_context* mupdf_context = init_context();
+    std::uint64_t seen_generation = 0;
 
     while (!(*should_quit_pointer)) {
+        refresh_worker_documents(thread_index, mupdf_context, seen_generation);
         // Publish the active path while removing the pending request, so a
         // cleanup cannot miss a search between dequeue and execution.
         search_request_mutex.lock();
@@ -599,6 +602,24 @@ fz_document* PdfRenderer::get_document_with_path(int thread_index, fz_context* m
     return ret_val;
 }
 
+void PdfRenderer::refresh_worker_documents(int thread_index, fz_context* context, std::uint64_t& seen_generation) {
+    const auto generation = document_invalidation_generation.load(std::memory_order_relaxed);
+    if (generation == seen_generation) return;
+
+    // Only the owning worker can be using these documents. Other workers and
+    // search may be using their own copies, so never drop their entries here.
+    std::lock_guard<std::mutex> lock(opened_documents_mutex);
+    for (auto it = opened_documents.begin(); it != opened_documents.end();) {
+        if (it->first.first == thread_index) {
+            fz_drop_document(context, it->second);
+            it = opened_documents.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    seen_generation = generation;
+}
+
 void PdfRenderer::delete_old_pixmaps(int thread_index, fz_context* mupdf_context) {
     // this function should only be called from the worker thread
     pixmap_drop_mutex[thread_index].lock();
@@ -620,12 +641,14 @@ void PdfRenderer::clear_cache() {
 void PdfRenderer::run(int thread_index) {
     fz_context* mupdf_context = init_context();
     thread_contexts[thread_index] = mupdf_context;
+    std::uint64_t seen_generation = 0;
 
     while (!(*should_quit_pointer)) {
         pending_requests_mutex.lock();
 
         while (pending_render_requests.size() == 0) {
             pending_requests_mutex.unlock();
+            refresh_worker_documents(thread_index, mupdf_context, seen_generation);
             cached_response_mutex.lock();
             for (int i = 0; i < cached_responses.size(); i++) {
                 if ((cached_responses[i].thread == thread_index) && (cached_responses[i].texture == 0) && (cached_responses[i].pixmap == nullptr)) {
@@ -651,14 +674,7 @@ void PdfRenderer::run(int thread_index) {
         // if the request is already rendered, just return the previous result
         cached_response_mutex.lock();
 
-        if (are_documents_invalidated) {
-            std::lock_guard<std::mutex> lock(opened_documents_mutex);
-            for (auto [_, document] : opened_documents) {
-                fz_drop_document(mupdf_context, document);
-            }
-            opened_documents.clear();
-            are_documents_invalidated = false;
-        }
+        refresh_worker_documents(thread_index, mupdf_context, seen_generation);
 
         bool is_already_rendered = false;
         for (const auto& cached_rep : cached_responses) {
