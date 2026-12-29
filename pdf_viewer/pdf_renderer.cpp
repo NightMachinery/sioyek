@@ -8,6 +8,7 @@
 #include <atomic>
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
+#include <malloc/malloc.h>
 #endif
 
 extern bool LINEAR_TEXTURE_FILTERING;
@@ -307,7 +308,7 @@ GLuint PdfRenderer::try_closest_rendered_page(std::wstring doc_path, int page, b
 void PdfRenderer::delete_old_pages(bool force_all, bool invalidate_all) {
     /*
     Deletes old cached pages. This function should only be called from the main thread.
-    OpenGL textures are released immediately but pixmaps should be freed from the thread
+    OpenGL textures require a current shared context. Pixmaps are freed on the thread
     that created them, so we add old pixmaps to pixmaps_to_delete and delete them later from the worker thread
     */
 
@@ -414,6 +415,13 @@ void PdfRenderer::collect_memory() {
     if (pressure || (hidden && !hidden_store_trimmed)) {
         // Cloned contexts share a store protected by MuPDF's allocation lock.
         fz_empty_store(context_to_clone);
+#ifdef __APPLE__
+        // Workers drain queued pixmaps asynchronously. Give them a chance to
+        // finish before asking malloc to return unused pages, off the UI thread.
+        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
+            dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), nullptr,
+            [](void*) { malloc_zone_pressure_relief(nullptr, 0); });
+#endif
         if (hidden) hidden_store_trimmed = true;
     }
     if (context_widget && !textures_to_delete.empty()) {
