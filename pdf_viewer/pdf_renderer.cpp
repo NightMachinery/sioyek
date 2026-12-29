@@ -335,7 +335,8 @@ void PdfRenderer::delete_old_pages(bool force_all, bool invalidate_all) {
     entries.reserve(cached_responses.size());
     for (auto& response : cached_responses) {
         if (invalidate_all) response.invalid = true;
-        entries.push_back({response.last_access_time, response_bytes(response), response.pending});
+        entries.push_back({response.last_access_time, response_bytes(response), response.pending,
+                           response.request.slice_index >= 0});
     }
     if (invalidate_all || force_all) are_documents_invalidated = true;
     auto selected = select_render_cache_evictions(entries, now, CACHE_INVALID_MILIES,
