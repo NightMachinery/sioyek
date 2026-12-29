@@ -6,7 +6,10 @@ pixmaps and textures. The default is 256. The renderer also respects the
 exceed the byte limit, so it is not a limit on the process's total memory.
 Texture sizes are estimates and other caches and temporary allocations are not
 included. A lower setting can require more rerendering when navigating or
-zooming.
+zooming. When entries are old enough to evict, tiles are removed first,
+then full-page rasters larger than 64 MiB, then other pages. The page-count
+target does not evict ordinary pages solely because recent tiles are protected;
+the byte budget can still require those pages to be evicted.
 
 When every reader window has stayed hidden or minimized for ten seconds, the
 renderer clears completed page renders and empties the MuPDF resource store.
