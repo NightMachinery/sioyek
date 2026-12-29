@@ -135,6 +135,7 @@ public:
 
     void start_threads();
     void join_threads();
+    void cancel_widget_search(bool* searching_flag);
     void free_all_resources_for_document(std::wstring doc_path);
 
     bool is_busy();

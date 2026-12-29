@@ -834,6 +834,18 @@ bool PdfRenderer::is_busy() {
     return pending_render_requests.size() > 0;
 }
 
+void PdfRenderer::cancel_widget_search(bool* searching_flag) {
+    // The result vector, mutex and progress fields belong to the widget.
+    // Other windows may still be searching the same document.
+    std::unique_lock<std::mutex> lock(search_request_mutex);
+    if (pending_search_request && pending_search_request->is_searching == searching_flag)
+        pending_search_request.reset();
+    if (active_search_flag == searching_flag) {
+        cancel_active_search = true;
+        search_finished.wait(lock, [&] { return active_search_flag != searching_flag; });
+    }
+}
+
 void PdfRenderer::free_all_resources_for_document(std::wstring doc_path) {
     // Do not wait while holding either queue lock: active workers need them to
     // observe cancellation or finish dequeuing.

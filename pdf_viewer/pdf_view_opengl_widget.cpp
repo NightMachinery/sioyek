@@ -757,6 +757,7 @@ PdfViewOpenGLWidget::PdfViewOpenGLWidget(DocumentView* document_view, PdfRendere
     is_helper(is_helper)
 {
     pdf_renderer->register_reader_widget(this);
+    connect(pdf_renderer, &QObject::destroyed, this, [this] { this->pdf_renderer = nullptr; });
     creation_time = QDateTime::currentDateTime();
 
     QSurfaceFormat format;
@@ -2080,6 +2081,7 @@ void PdfViewOpenGLWidget::on_document_view_reset() {
 }
 
 PdfViewOpenGLWidget::~PdfViewOpenGLWidget() {
+    if (pdf_renderer) pdf_renderer->cancel_widget_search(&is_searching);
     if (is_opengl_initialized) {
         //glDeleteVertexArrays(1, &vertex_array_object);
     }
