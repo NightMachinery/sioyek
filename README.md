@@ -48,6 +48,8 @@ Ubuntu | [sioyek](https://packages.ubuntu.com/sioyek) | [@viccie30](https://gith
 
 
 ## Documentation
+
+See [render memory and high zoom](docs/render-cache.md) and [document caches](docs/document-caches.md) for this fork’s memory settings.
 You can view the official documentation [here](https://sioyek-documentation.readthedocs.io/en/latest/).
 ## Feature Video Overview
 
