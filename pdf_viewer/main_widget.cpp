@@ -1096,7 +1096,21 @@ MainWidget::MainWidget(fz_context* mupdf_context,
 
     // when pdf renderer's background threads finish rendering a page or find a new search result
     // we need to update the ui
-    QObject::connect(pdf_renderer, &PdfRenderer::render_advance, this, &MainWidget::invalidate_render);
+    // Present newly rendered tiles without waiting for the slower UI timer.
+    // Batch worker completions so adjacent tiles share a paint.
+    auto* render_timer = new QTimer(this);
+    render_timer->setSingleShot(true);
+    render_timer->setInterval(8);
+    connect(render_timer, &QTimer::timeout, this, [this] {
+        if (opengl_widget && opengl_widget->isVisible() && !isMinimized())
+            opengl_widget->update();
+        if (helper_opengl_widget_ && helper_opengl_widget_->isVisible() && !helper_opengl_widget_->isMinimized())
+            helper_opengl_widget_->update();
+    });
+    connect(pdf_renderer, &PdfRenderer::render_advance, this, [this, render_timer] {
+        invalidate_render();
+        if (!render_timer->isActive()) render_timer->start();
+    });
     QObject::connect(pdf_renderer, &PdfRenderer::search_advance, this, &MainWidget::invalidate_ui);
 
     // we check periodically to see if the ui needs updating
