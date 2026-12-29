@@ -9054,6 +9054,9 @@ void MainWidget::handle_goto_loaded_document() {
         },
         [&](std::wstring* path) {
             std::optional<Document*> doc_to_delete = document_manager->get_cached_document(*path);
+            // Cancel and join renderer work while any window-owned search state
+            // is still alive, before closing windows that reference this path.
+            if (doc_to_delete) pdf_renderer->free_all_resources_for_document(*path);
             if (!doc_to_delete) {
                 document_manager->remove_tab(*path);
             }

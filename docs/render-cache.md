@@ -21,3 +21,10 @@ Only tiles near the visible area are requested. Oversized pages are excluded
 from adjacent-page, link-target, and presentation preloads. This limits large
 raster allocations but may briefly show blank tiles when moving or zooming,
 because a tile grid at one zoom cannot always reuse a different grid.
+
+When a tab is explicitly removed, the renderer removes queued work and cached
+responses for that document, waits for in-flight renders, and cancels an active
+search of the same document between pages. It waits for that search to finish
+using its caller's state before closing the windows. A search of another
+file continues without waiting for its full scan. GPU textures are released
+later when a shared OpenGL context is current.

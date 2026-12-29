@@ -444,19 +444,22 @@ void PdfRenderer::run_search(int thread_index)
     fz_context* mupdf_context = init_context();
 
     while (!(*should_quit_pointer)) {
+        // Publish the active path while removing the pending request, so a
+        // cleanup cannot miss a search between dequeue and execution.
+        search_request_mutex.lock();
         if (pending_search_request.has_value()) {
-
-            search_request_mutex.lock();
             SearchRequest req = pending_search_request.value();
             pending_search_request = {};
+            search_is_busy = true;
+            active_search_path = req.path;
+            active_search_flag = req.is_searching;
+            cancel_active_search = false;
             search_request_mutex.unlock();
 
             SearchCaseSensitivity search_case_sensitivity = SearchCaseSensitivity::CaseInsensitive;
             if (CASE_SENSITIVE_SEARCH) search_case_sensitivity = SearchCaseSensitivity::CaseSensitive;
             if (SMARTCASE_SEARCH) search_case_sensitivity = SearchCaseSensitivity::SmartCase;
 
-            search_is_busy = true;
-            searching_mutex.lock();
             fz_document* doc = get_document_with_path(thread_index, mupdf_context, req.path);
 
             int num_pages_in_document = fz_count_pages(mupdf_context, doc);
@@ -488,7 +491,11 @@ void PdfRenderer::run_search(int thread_index)
 
             int num_handled_pages = 0;
             int i = req.start_page;
-            while (num_handled_pages < num_pages && (!pending_search_request.has_value()) && (!(*should_quit_pointer))) {
+            while (num_handled_pages < num_pages && !(*should_quit_pointer)) {
+                {
+                    std::lock_guard<std::mutex> lock(search_request_mutex);
+                    if (cancel_active_search || pending_search_request.has_value()) break;
+                }
                 num_handled_pages++;
 
                 fz_stext_page* stext_page = fz_new_stext_page_from_page_number(mupdf_context, doc, i, nullptr);
@@ -529,7 +536,6 @@ void PdfRenderer::run_search(int thread_index)
                     i = page_begin;
                 }
             }
-            searching_mutex.unlock();
             req.search_results_mutex->lock();
             *req.is_searching = false;
             //*invalidate_pointer = true;
@@ -538,9 +544,17 @@ void PdfRenderer::run_search(int thread_index)
             //}
             emit search_advance();
             req.search_results_mutex->unlock();
+            {
+                std::lock_guard<std::mutex> lock(search_request_mutex);
+                active_search_path.clear();
+                active_search_flag = nullptr;
+                search_is_busy = false;
+            }
+            search_finished.notify_all();
         }
         else {
             search_is_busy = false;
+            search_request_mutex.unlock();
             sleep_ms(100);
         }
     }
@@ -628,6 +642,9 @@ void PdfRenderer::run(int thread_index) {
         if (*should_quit_pointer) break;
         //cout << "worker thread running ... pending requests: " << pending_render_requests.size() << endl;
 
+        // Claim the worker before dequeue; cleanup can now purge the queue and
+        // wait on this mutex without missing a request between those steps.
+        thread_rendering_mutex[thread_index].lock();
         RenderRequest req = pending_render_requests[pending_render_requests.size() - 1];
 
         // if the request is already rendered, just return the previous result
@@ -661,7 +678,6 @@ void PdfRenderer::run(int thread_index) {
         cached_response_mutex.unlock();
         pending_render_requests.pop_back();
         pending_requests_mutex.unlock();
-        thread_rendering_mutex[thread_index].lock();
         thread_busy_status[thread_index] = true;
 
         if (!is_already_rendered) {
@@ -788,6 +804,7 @@ bool operator==(const RenderRequest& lhs, const RenderRequest& rhs) {
 
 
 bool PdfRenderer::is_search_busy() {
+    std::lock_guard<std::mutex> lock(search_request_mutex);
     return pending_search_request.has_value() || search_is_busy;
 
 }
@@ -801,26 +818,63 @@ bool PdfRenderer::is_busy() {
 }
 
 void PdfRenderer::free_all_resources_for_document(std::wstring doc_path) {
-    searching_mutex.lock();
-    for (int i = 0; i < num_threads; i++) {
-        thread_rendering_mutex[i].lock();
+    // Do not wait while holding either queue lock: active workers need them to
+    // observe cancellation or finish dequeuing.
+    std::optional<SearchRequest> canceled_pending;
+    bool pending_shares_active_flag = false;
+    {
+        std::unique_lock<std::mutex> lock(search_request_mutex);
+        if (pending_search_request && pending_search_request->path == doc_path) {
+            canceled_pending = *pending_search_request;
+            pending_shares_active_flag = active_search_flag == canceled_pending->is_searching;
+            pending_search_request.reset();
+        }
+        if (active_search_path == doc_path) cancel_active_search = true;
+        // The worker clears its active path only after its last access to the
+        // caller's search state. A search of another path need not finish.
+        search_finished.wait(lock, [&] { return active_search_path != doc_path; });
     }
-    
-    delete_old_pages(true, true); // todo: this is overkill, just delete the pixmaps for the document
+    if (canceled_pending && !pending_shares_active_flag) {
+        std::lock_guard<std::mutex> lock(*canceled_pending->search_results_mutex);
+        *canceled_pending->is_searching = false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(pending_requests_mutex);
+        pending_render_requests.erase(std::remove_if(pending_render_requests.begin(),
+            pending_render_requests.end(), [&](const RenderRequest& req) { return req.path == doc_path; }),
+            pending_render_requests.end());
+    }
 
-    for (int i = 0; i < num_threads; i++) {
-        auto index = std::make_pair(i, doc_path);
-        if (opened_documents.find(index) != opened_documents.end()) {
-            fz_document* doc_to_delete = opened_documents[index];
-            fz_drop_document(thread_contexts[i], doc_to_delete);
-            opened_documents.erase(index);
+    for (int i = 0; i < num_threads; i++) thread_rendering_mutex[i].lock();
+
+    {
+        std::lock_guard<std::mutex> lock(cached_response_mutex);
+        for (size_t i = cached_responses.size(); i-- > 0;) {
+            const RenderResponse& resp = cached_responses[i];
+            if (resp.request.path != doc_path) continue;
+            if (resp.texture) textures_to_delete.push_back(resp.texture);
+            else if (resp.pixmap) {
+                std::lock_guard<std::mutex> drop_lock(pixmap_drop_mutex[resp.thread]);
+                pixmaps_to_drop[resp.thread].push_back(resp.pixmap);
+            }
+            cached_responses.erase(cached_responses.begin() + i);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(opened_documents_mutex);
+        // The last index belongs to the search worker.
+        for (int i = 0; i <= num_threads; i++) {
+            auto it = opened_documents.find(std::make_pair(i, doc_path));
+            if (it != opened_documents.end()) {
+                // All worker documents for this path are idle; the main-thread
+                // context is a sibling of the contexts that opened them.
+                fz_drop_document(context_to_clone, it->second);
+                opened_documents.erase(it);
+            }
         }
     }
 
-    for (int i = 0; i < num_threads; i++) {
-        thread_rendering_mutex[i].unlock();
-    }
-    searching_mutex.unlock();
+    for (int i = 0; i < num_threads; i++) thread_rendering_mutex[i].unlock();
 }
 
 void PdfRenderer::debug() {

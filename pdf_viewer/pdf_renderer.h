@@ -4,6 +4,7 @@
 #include <string>
 #include <mupdf/fitz.h>
 #include <mutex>
+#include <condition_variable>
 #include <variant>
 #include <unordered_map>
 #include <map>
@@ -84,7 +85,11 @@ class PdfRenderer : public QObject {
     std::vector<std::thread> worker_threads;
     std::thread search_thread;
     std::vector<bool> thread_busy_status;
+    // Protected by search_request_mutex.
     bool search_is_busy = false;
+    bool cancel_active_search = false;
+    std::wstring active_search_path;
+    bool* active_search_flag = nullptr;
 
     std::mutex opened_documents_mutex;
     std::mutex pending_requests_mutex;
@@ -96,7 +101,7 @@ class PdfRenderer : public QObject {
     // pages kept in the cache on top of num_cached_pages, for preloaded link targets
     int extra_cached_pages = 0;
 
-    std::mutex searching_mutex;
+    std::condition_variable search_finished;
     std::vector<std::mutex> thread_rendering_mutex;
 
     QTimer garbage_collect_timer;
