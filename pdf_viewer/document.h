@@ -119,6 +119,7 @@ private:
     std::unordered_map<int, std::vector<PdfLink>> cached_merged_pdf_links;
     std::unordered_map<int, std::vector<PagelessDocumentRect>> cached_flat_words;
     std::unordered_map<int, std::vector<std::vector<PagelessDocumentRect>>> cached_flat_word_chars;
+    std::deque<int> cached_flat_words_order;
     QStandardItemModel* cached_toc_model = nullptr;
 
     // accumulated page heights (i.e. the height of the page plus the height of all the pages before it)

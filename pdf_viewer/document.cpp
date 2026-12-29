@@ -988,6 +988,9 @@ Document::~Document() {
         document_indexing_thread.value().join();
     }
 
+    delete cached_toc_model;
+    clear_toc_nodes();
+
     if (doc != nullptr) {
         fz_try(context) {
 
@@ -3107,6 +3110,16 @@ std::vector<PagelessDocumentRect> Document::get_page_flat_words(int page) {
     std::vector<std::vector<PagelessDocumentRect>> word_char_rects;
     get_flat_chars_from_stext_page(stext_page, flat_chars);
     get_flat_words_from_flat_chars(flat_chars, word_rects, &word_char_rects);
+    // Retain a small window of pages: character rectangles can be large on
+    // long documents, and the two caches must be evicted together.
+    constexpr size_t MAX_CACHED_FLAT_WORD_PAGES = 10;
+    if (cached_flat_words_order.size() >= MAX_CACHED_FLAT_WORD_PAGES) {
+        int evicted_page = cached_flat_words_order.front();
+        cached_flat_words_order.pop_front();
+        cached_flat_words.erase(evicted_page);
+        cached_flat_word_chars.erase(evicted_page);
+    }
+    cached_flat_words_order.push_back(page);
     cached_flat_words[page] = word_rects;
     cached_flat_word_chars[page] = word_char_rects;
     return word_rects;
@@ -3351,7 +3364,10 @@ int Document::add_stext_page_to_created_toc(fz_stext_page* stext_page,
                 toc_node_stack.pop_back();
             }
 
-            if (are_same) return;
+            if (are_same) {
+                delete node;
+                return;
+            }
             num_new_entries += 1;
 
             if (toc_node_stack.size() > 0) {
@@ -3540,6 +3556,12 @@ void Document::clear_toc_nodes() {
         clear_toc_node(node);
     }
     top_level_toc_nodes.clear();
+    for (auto node : created_top_level_toc_nodes) {
+        clear_toc_node(node);
+    }
+    created_top_level_toc_nodes.clear();
+    flat_toc_names.clear();
+    flat_toc_pages.clear();
 }
 
 void Document::clear_toc_node(TocNode* node) {
@@ -3637,7 +3659,9 @@ void Document::clear_document_caches() {
     cached_line_texts.clear();
     cached_page_line_rects.clear();
     cached_page_index.clear();
-
+    cached_flat_words.clear();
+    cached_flat_word_chars.clear();
+    cached_flat_words_order.clear();
 
     for (auto [_, cached_small_pixmap] : cached_small_pixmaps) {
         fz_drop_pixmap(context, cached_small_pixmap);
@@ -3658,8 +3682,8 @@ void Document::clear_document_caches() {
     delete cached_toc_model;
     cached_toc_model = nullptr;
 
-    super_fast_search_index.clear();
-    super_fast_page_begin_indices.clear();
+    std::wstring().swap(super_fast_search_index);
+    std::vector<int>().swap(super_fast_page_begin_indices);
     super_fast_search_index_ready = false;
 
     clear_toc_nodes();
