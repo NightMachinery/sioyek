@@ -36,6 +36,10 @@ std::atomic<bool> memory_pressure_pending{false};
 void on_memory_pressure(void*) {
     memory_pressure_pending.store(true, std::memory_order_relaxed);
 }
+void release_unused_heap() {
+    dispatch_async_f(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), nullptr,
+        [](void*) { malloc_zone_pressure_relief(nullptr, 0); });
+}
 void install_memory_pressure_source() {
     static std::once_flag once;
     std::call_once(once, [] {
@@ -62,6 +66,14 @@ num_threads(num_threads)
 
 #ifdef __APPLE__
     install_memory_pressure_source();
+    // Returning large freed allocations does not invalidate cached textures.
+    // Wait for a quiet interval so the allocator can reuse them during zoom.
+    auto* idle_heap_timer = new QTimer(this);
+    idle_heap_timer->setSingleShot(true);
+    connect(this, &PdfRenderer::render_advance, this, [idle_heap_timer] {
+        idle_heap_timer->start(10000);
+    });
+    connect(idle_heap_timer, &QTimer::timeout, this, release_unused_heap);
 #endif
     // this interval must be less than cache invalidation time
     garbage_collect_timer.setInterval(1000);
@@ -475,9 +487,7 @@ void PdfRenderer::collect_memory() {
 #ifdef __APPLE__
         // Workers drain queued pixmaps asynchronously. Give them a chance to
         // finish before asking malloc to return unused pages, off the UI thread.
-        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
-            dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), nullptr,
-            [](void*) { malloc_zone_pressure_relief(nullptr, 0); });
+        QTimer::singleShot(1000, this, release_unused_heap);
 #endif
         if (hidden) hidden_store_trimmed = true;
     }
