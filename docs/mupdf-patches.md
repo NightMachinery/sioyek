@@ -121,6 +121,10 @@ tests/mupdf-store-race/run.sh [THREADS] [SECONDS]              # patched, defaul
 tests/mupdf-store-race/run.sh --unpatched [THREADS] [SECONDS]  # without the fix
 ```
 
+Set `MUPDF_STRESS_BUILD_DIR` and `MUPDF_STRESS_OUTPUT_DIR` to put the
+compiler outputs and test files elsewhere, and `MAKE_PARALLEL` to limit build
+concurrency. Use separate build directories for patched and unpatched runs.
+
 `--unpatched` reverses the patch for the build, builds into
 `mupdf/build/sanitize-unpatched`, and re-applies the patch when it exits.
 Without the fix, it fails within a few seconds with the stack of the crash:

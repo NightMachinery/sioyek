@@ -17,7 +17,7 @@ test_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${test_dir}/../.." && pwd)"
 mupdf_dir="${repo_root}/mupdf"
 patch="${repo_root}/patches/mupdf/0001-pdf-store-do-not-compare-keys-across-documents.patch"
-out_dir="${test_dir}/build"
+out_dir="${MUPDF_STRESS_OUTPUT_DIR:-${test_dir}/build}"
 
 variant=sanitize
 if [[ "${1:-}" == --unpatched ]]; then
@@ -36,15 +36,17 @@ fi
 
 if [[ "$(uname)" == Darwin ]]; then
     lib_path="${LIBRARY_PATH:-/opt/homebrew/lib}"
-    jobs="$(sysctl -n hw.ncpu)"
+    jobs="${MAKE_PARALLEL:-$(sysctl -n hw.ncpu)}"
 else
     lib_path="${LIBRARY_PATH:-/usr/lib}"
-    jobs="$(nproc)"
+    jobs="${MAKE_PARALLEL:-$(nproc)}"
 fi
+
+mupdf_build_dir="${MUPDF_STRESS_BUILD_DIR:-${mupdf_dir}/build/${variant}}"
 
 # Apple clang has no LeakSanitizer, which mupdf's sanitize build also asks
 # for, so override SANITIZE_FLAGS with AddressSanitizer alone.
-make -C "${mupdf_dir}" build=sanitize OUT="build/${variant}" \
+make -C "${mupdf_dir}" build=sanitize OUT="${mupdf_build_dir}" \
     SANITIZE_FLAGS=-fsanitize=address HAVE_GLUT=no HAVE_X11=no \
     XLIBS="-L${lib_path}" -j"${jobs}" libs
 
@@ -52,8 +54,8 @@ mkdir -p "${out_dir}"
 python3 -I "${test_dir}/make_pdf.py" "${out_dir}/inline-shadings.pdf"
 cc -g -O1 -fsanitize=address -fno-omit-frame-pointer \
     -I"${mupdf_dir}/include" "${test_dir}/stress.c" \
-    "${mupdf_dir}/build/${variant}/libmupdf.a" \
-    "${mupdf_dir}/build/${variant}/libmupdf-third.a" \
+    "${mupdf_build_dir}/libmupdf.a" \
+    "${mupdf_build_dir}/libmupdf-third.a" \
     -lpthread -lm -o "${out_dir}/stress-${variant}"
 
 ASAN_OPTIONS="${ASAN_OPTIONS:-abort_on_error=0:halt_on_error=1}" \
