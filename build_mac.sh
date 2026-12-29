@@ -5,6 +5,15 @@ set -exo pipefail
 export INCLUDE_PATH=/opt/homebrew/include
 export LIBRARY_PATH=/opt/homebrew/lib
 
+# Build MuPDF and the app for the same minimum macOS version. Without this,
+# clang defaults MuPDF objects to the build machine's macOS version.
+MACOSX_DEPLOYMENT_TARGET="$(command awk '/^[[:space:]]*QMAKE_MACOSX_DEPLOYMENT_TARGET[[:space:]]*=/ { print $3; exit }' pdf_viewer_build_config.pro)"
+if [[ -z "${MACOSX_DEPLOYMENT_TARGET}" ]]; then
+    echo "Missing macOS deployment target in pdf_viewer_build_config.pro" >&2
+    exit 1
+fi
+export MACOSX_DEPLOYMENT_TARGET
+
 incremental_p="${SIOYEK_BUILD_INCREMENTAL_P}"
 # Using `SIOYEK_BUILD_INCREMENTAL_P=y` will cause the build script to become optimized for the local development builds and not publishing the app.
 
