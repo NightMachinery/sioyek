@@ -155,6 +155,9 @@ public:
         int>> range = {});
 
     GLuint find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height);
+    bool has_reusable_rendered_page(const RenderRequest& request);
+    std::optional<RenderRequest> find_fallback_grid(const RenderRequest& request);
+    GLuint find_cached_fallback(const RenderRequest& request, float display_zoom, int* width, int* height);
     void delete_old_pages(bool force_all = false, bool invalidate_all = false);
     void delete_queued_textures();
     void register_reader_widget(QOpenGLWidget* widget);

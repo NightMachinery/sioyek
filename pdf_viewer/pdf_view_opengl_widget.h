@@ -27,6 +27,7 @@
 
 class DocumentView;
 class PdfRenderer;
+struct RenderRequest;
 class ConfigManager;
 class ScratchPad;
 
@@ -249,7 +250,8 @@ public:
     std::optional<SearchResult> get_current_search_result();
     void goto_search_result(int offset, bool overview = false);
     void render_overview(OverviewState overview);
-    void render_page(int page_number, bool in_overview=false, ColorPalette forced_palette=ColorPalette::None, bool stencils_allowed=true);
+    void render_page(int page_number, bool in_overview=false, ColorPalette forced_palette=ColorPalette::None, bool stencils_allowed=true,
+        const RenderRequest* fallback_grid=nullptr, std::vector<NormalizedWindowRect>* fallback_coverage=nullptr);
     bool get_is_searching(float* prog);
     void search_text(const std::wstring& text, SearchCaseSensitivity case_sensitive = SearchCaseSensitivity::CaseInsensitive, bool regex = false, std::optional<std::pair<int, int>> range = {});
     void set_dark_mode(bool mode);

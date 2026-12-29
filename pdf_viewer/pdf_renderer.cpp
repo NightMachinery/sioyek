@@ -5,6 +5,7 @@
 #include <QOpenGLContext>
 #include <algorithm>
 #include <cstdint>
+#include <cmath>
 #include <atomic>
 #include <chrono>
 #ifdef __APPLE__
@@ -271,6 +272,58 @@ GLuint PdfRenderer::find_rendered_page(std::wstring path, int page, bool should_
     return 0;
 }
 
+bool PdfRenderer::has_reusable_rendered_page(const RenderRequest& request) {
+    std::lock_guard<std::mutex> lock(cached_response_mutex);
+    for (const auto& response : cached_responses) {
+        const auto& candidate = response.request;
+        if (response.pending || response.invalid || candidate.path != request.path ||
+            candidate.page != request.page || candidate.should_render_annotations != request.should_render_annotations ||
+            candidate.display_scale != request.display_scale || candidate.slice_index != request.slice_index ||
+            candidate.num_h_slices != request.num_h_slices || candidate.num_v_slices != request.num_v_slices) continue;
+        // Exact pixmaps can be uploaded by find_rendered_page; a different zoom must already have a texture.
+        if (response.texture || (candidate.zoom_level == request.zoom_level && response.pixmap)) return true;
+    }
+    return false;
+}
+
+std::optional<RenderRequest> PdfRenderer::find_fallback_grid(const RenderRequest& request) {
+    std::lock_guard<std::mutex> lock(cached_response_mutex);
+    std::optional<RenderRequest> best;
+    double best_distance = 0;
+    for (const auto& response : cached_responses) {
+        const auto& candidate = response.request;
+        if (response.pending || response.invalid || !response.texture ||
+            candidate.path != request.path || candidate.page != request.page ||
+            candidate.should_render_annotations != request.should_render_annotations ||
+            candidate.display_scale != request.display_scale || candidate.zoom_level <= 0 ||
+            (candidate.zoom_level == request.zoom_level && candidate.num_h_slices == request.num_h_slices &&
+             candidate.num_v_slices == request.num_v_slices &&
+             (candidate.slice_index < 0) == (request.slice_index < 0))) continue;
+        double distance = std::abs(std::log(candidate.zoom_level / request.zoom_level));
+        // A whole page provides coverage even when an older tiled grid is incomplete.
+        bool whole = candidate.slice_index < 0;
+        bool best_whole = best && best->slice_index < 0;
+        if (!best || (whole && !best_whole) || (whole == best_whole && distance < best_distance)) {
+            best = candidate;
+            best_distance = distance;
+        }
+    }
+    return best;
+}
+
+GLuint PdfRenderer::find_cached_fallback(const RenderRequest& request, float display_zoom, int* width, int* height) {
+    std::lock_guard<std::mutex> lock(cached_response_mutex);
+    for (auto& response : cached_responses) {
+        if (!response.pending && !response.invalid && response.texture && response.request == request) {
+            response.last_access_time = QDateTime::currentMSecsSinceEpoch();
+            if (width) *width = static_cast<int>(response.width * display_zoom / request.zoom_level);
+            if (height) *height = static_cast<int>(response.height * display_zoom / request.zoom_level);
+            return response.texture;
+        }
+    }
+    return 0;
+}
+
 GLuint PdfRenderer::try_closest_rendered_page(std::wstring doc_path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height) {
     /*
     If the requested page is not available, we try to find the rendered page with the closest
@@ -283,7 +336,7 @@ GLuint PdfRenderer::try_closest_rendered_page(std::wstring doc_path, int page, b
 
     RenderResponse* best_response = nullptr;
     for (auto& cached_resp : cached_responses) {
-        if (cached_resp.pending) continue;
+        if (cached_resp.pending || cached_resp.invalid) continue;
         if ((cached_resp.request.slice_index == index) &&
             (cached_resp.request.num_h_slices == num_h_slices) &&
             (cached_resp.request.num_v_slices == num_v_slices) &&
@@ -292,7 +345,7 @@ GLuint PdfRenderer::try_closest_rendered_page(std::wstring doc_path, int page, b
             (cached_resp.request.should_render_annotations == should_render_annotations) &&
             (cached_resp.request.page == page) &&
             (cached_resp.texture != 0)) {
-            float diff = cached_resp.request.zoom_level - zoom_level;
+            float diff = std::abs(cached_resp.request.zoom_level - zoom_level);
             if (diff <= min_diff) {
                 min_diff = diff;
                 best_texture = cached_resp.texture;

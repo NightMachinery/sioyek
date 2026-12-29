@@ -24,7 +24,10 @@ area or 8192 pixels on either axis use tiles of approximately 2048 pixels per
 side. Only tiles near the visible area are requested. Oversized pages are excluded
 from adjacent-page, link-target, and presentation preloads. This limits large
 raster allocations but may briefly show blank tiles when moving or zooming,
-because a tile grid at one zoom cannot always reuse a different grid.
+because a tile grid at one zoom cannot always reuse a different grid. When a
+previously displayed grid is still cached, its textures are drawn underneath
+missing tiles until sharper renders arrive. Missing or evicted parts of the
+previous grid cannot provide this fallback.
 
 When a tab is explicitly removed, the renderer removes queued work and cached
 responses for that document, waits for in-flight renders, and cancels an active

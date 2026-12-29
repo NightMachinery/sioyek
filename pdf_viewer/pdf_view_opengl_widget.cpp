@@ -999,7 +999,8 @@ Document* PdfViewOpenGLWidget::doc(bool overview){
     return document_view->get_document();
 }
 
-void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPalette forced_color_palette, bool stencils_allowed) {
+void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPalette forced_color_palette, bool stencils_allowed,
+    const RenderRequest* fallback_grid, std::vector<NormalizedWindowRect>* fallback_coverage) {
 
     if (!valid_document()) return;
 
@@ -1021,6 +1022,52 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
 
     bool is_sliced = num_slices_for_page_rect(page_rect, zoom_level, devicePixelRatioF(), rotation_index, &nh, &nv);
     if (nh <= 0 || nv <= 0) return;
+    std::vector<NormalizedWindowRect> background_coverage;
+    GLuint whole_page_texture = 0;
+    int whole_page_width = -1, whole_page_height = -1;
+    if (fallback_grid) {
+        nh = fallback_grid->num_h_slices;
+        nv = fallback_grid->num_v_slices;
+        is_sliced = fallback_grid->slice_index >= 0;
+    } else {
+        RenderRequest target;
+        target.path = doc(in_overview)->get_path();
+        target.page = page_number;
+        target.should_render_annotations = doc(in_overview)->should_render_pdf_annotations();
+        target.zoom_level = zoom_level;
+        target.display_scale = devicePixelRatioF();
+        target.num_h_slices = nh;
+        target.num_v_slices = nv;
+        bool missing = false;
+        if (!is_sliced) {
+            // This is the normal fit-page path: one cache lookup, also used below.
+            target.slice_index = -1;
+            whole_page_texture = pdf_renderer->find_rendered_page(target.path, target.page,
+                target.should_render_annotations, -1, nh, nv, zoom_level, target.display_scale,
+                &whole_page_width, &whole_page_height);
+            missing = whole_page_texture == 0;
+        } else {
+            // Nearby prerender tiles should not trigger a redundant background pass.
+            NormalizedWindowRect visible;
+            visible.x0 = -1; visible.x1 = 1; visible.y0 = -1; visible.y1 = 1;
+            for (int i = 0; i < nh * nv; ++i) {
+                auto pos = rotated_slice_position(i % nh, i / nh, nh, nv, rotation_index);
+                PagelessDocumentRect rect({0, 0, doc(in_overview)->get_page_width(page_number), doc(in_overview)->get_page_height(page_number)});
+                rect = get_index_rect(rect, pos.row * pos.columns + pos.column, pos.columns, pos.rows);
+                NormalizedWindowRect window_rect = in_overview ? document_to_overview_rect(DocumentRect(rect, page_number)) :
+                    DocumentRect(rect, page_number).to_window_normalized(document_view);
+                if (!rects_intersect(window_rect, visible)) continue;
+                target.slice_index = i;
+                if (!pdf_renderer->has_reusable_rendered_page(target)) { missing = true; break; }
+            }
+        }
+        if (missing) {
+            if (is_helper) is_helper_waiting_for_render = true;
+            auto previous = pdf_renderer->find_fallback_grid(target);
+            if (previous) render_page(page_number, in_overview, forced_color_palette, stencils_allowed,
+                &*previous, &background_coverage);
+        }
+    }
 
     for (int i = 0; i < nh * nv; i++) {
         auto position = rotated_slice_position(i % nh, i / nh, nh, nv, rotation_index);
@@ -1063,7 +1110,17 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
             continue;
         }
 
-        GLuint texture = pdf_renderer->find_rendered_page(doc(in_overview)->get_path(),
+        GLuint texture = 0;
+        if (fallback_grid) {
+            RenderRequest old_request = *fallback_grid;
+            old_request.slice_index = is_sliced ? i : -1;
+            texture = pdf_renderer->find_cached_fallback(old_request, zoom_level, &rendered_width, &rendered_height);
+        } else if (!is_sliced) {
+            texture = whole_page_texture;
+            rendered_width = whole_page_width;
+            rendered_height = whole_page_height;
+        } else {
+            texture = pdf_renderer->find_rendered_page(doc(in_overview)->get_path(),
             page_number,
             doc(in_overview)->should_render_pdf_annotations(),
             index,
@@ -1073,6 +1130,10 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
             devicePixelRatioF(),
             &rendered_width,
             &rendered_height);
+        }
+        if (fallback_grid && !texture) continue;
+        // A placeholder would cover the older grid while sharp tiles arrive.
+        if (!texture && !background_coverage.empty()) continue;
 
         if (is_helper && !texture){
             is_helper_waiting_for_render = true;
@@ -1197,7 +1258,8 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
         glBindBuffer(GL_ARRAY_BUFFER, shared_gl_objects.vertex_buffer_object);
         glBufferData(GL_ARRAY_BUFFER, sizeof(page_vertices), page_vertices, GL_DYNAMIC_DRAW);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        
+        if (fallback_grid && fallback_coverage) fallback_coverage->push_back(window_rect);
+
         if (document_view->is_two_page_mode() && (stencils_allowed)) {
             disable_stencil();
         }
@@ -1239,7 +1301,7 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
                     glStencilFunc(GL_EQUAL, 2, 0xFF);
                     glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
 
-                    render_page(page_number, in_overview, target_palette, false);
+                    render_page(page_number, in_overview, target_palette, false, fallback_grid, nullptr);
 
                     glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
                     glStencilFunc(GL_EQUAL, 2, 0xFF);
@@ -1257,7 +1319,7 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
                     draw_stencil_rects(page_number, image_rects, false);
                     use_stencil_to_write(true);
 
-                    render_page(page_number, in_overview, target_palette, false);
+                    render_page(page_number, in_overview, target_palette, false, fallback_grid, nullptr);
                     disable_stencil();
                 }
             }
