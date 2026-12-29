@@ -743,7 +743,7 @@ void PdfViewOpenGLWidget::render_scratchpad(QPainter* painter) {
 //}
 
 void PdfViewOpenGLWidget::paintGL() {
-
+    pdf_renderer->delete_queued_textures();
     QPainter painter(this);
 
     QColor red_color = QColor::fromRgb(255, 0, 0);
@@ -766,6 +766,7 @@ PdfViewOpenGLWidget::PdfViewOpenGLWidget(DocumentView* document_view, PdfRendere
     config_manager(config_manager),
     is_helper(is_helper)
 {
+    pdf_renderer->register_reader_widget(this);
     creation_time = QDateTime::currentDateTime();
 
     QSurfaceFormat format;

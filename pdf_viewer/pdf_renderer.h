@@ -16,6 +16,9 @@
 
 #include <qobject.h>
 #include <qtimer.h>
+#include <QPointer>
+#include <QElapsedTimer>
+#include <QOpenGLWidget>
 
 #include "book.h"
 
@@ -45,7 +48,7 @@ struct SearchRequest {
 
 struct RenderResponse {
     RenderRequest request;
-    unsigned int last_access_time;
+    qint64 last_access_time;
     int thread;
     fz_pixmap* pixmap = nullptr;
     int width = -1;
@@ -73,6 +76,11 @@ class PdfRenderer : public QObject {
     std::vector<RenderRequest> pending_render_requests;
     std::optional<SearchRequest> pending_search_request;
     std::vector<RenderResponse> cached_responses;
+    // OpenGL objects can only be deleted while a shared context is current.
+    std::vector<GLuint> textures_to_delete;
+    std::vector<QPointer<QOpenGLWidget>> reader_widgets;
+    QElapsedTimer hidden_timer;
+    bool hidden_store_trimmed = false;
     std::vector<std::thread> worker_threads;
     std::thread search_thread;
     std::vector<bool> thread_busy_status;
@@ -104,6 +112,8 @@ class PdfRenderer : public QObject {
     fz_document* get_document_with_path(int thread_index, fz_context* mupdf_context, std::wstring path);
     GLuint try_closest_rendered_page(std::wstring doc_path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height);
     void delete_old_pixmaps(int thread_index, fz_context* mupdf_context);
+    void trim_render_cache(bool hidden);
+    void collect_memory();
     void run(int thread_index);
     void run_search(int thread_index);
     int get_pending_response_index_with_thread_index(const RenderRequest& req, int thread_index);
@@ -136,6 +146,8 @@ public:
 
     GLuint find_rendered_page(std::wstring path, int page, bool should_render_annotations, int index, int num_h_slices, int num_v_slices, float zoom_level, float display_scale, int* page_width, int* page_height);
     void delete_old_pages(bool force_all = false, bool invalidate_all = false);
+    void delete_queued_textures();
+    void register_reader_widget(QOpenGLWidget* widget);
     void add_password(std::wstring path, std::string password);
     void debug();
     void set_num_cached_pages(int n_cached_pages);

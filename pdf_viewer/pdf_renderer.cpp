@@ -1,6 +1,14 @@
 #include "pdf_renderer.h"
+#include "render_cache_policy.h"
 #include "utils.h"
 #include <qdatetime.h>
+#include <QOpenGLContext>
+#include <algorithm>
+#include <cstdint>
+#include <atomic>
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#endif
 
 extern bool LINEAR_TEXTURE_FILTERING;
 extern int NUM_V_SLICES;
@@ -15,7 +23,30 @@ extern float CUSTOM_BACKGROUND_COLOR[3];
 extern float CUSTOM_TEXT_COLOR[3];
 extern float CUSTOM_COLOR_CONTRAST;
 extern int MAX_PENDING_REQUESTS;
+extern int RENDER_CACHE_SIZE_MB;
 extern unsigned int CACHE_INVALID_MILIES;
+
+#ifdef __APPLE__
+namespace {
+// The dispatch source has process lifetime and never references a renderer.
+std::atomic<bool> memory_pressure_pending{false};
+void on_memory_pressure(void*) {
+    memory_pressure_pending.store(true, std::memory_order_relaxed);
+}
+void install_memory_pressure_source() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+            DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+            dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0));
+        if (source) {
+            dispatch_source_set_event_handler_f(source, on_memory_pressure);
+            dispatch_resume(source);
+        }
+    });
+}
+}
+#endif
 
 PdfRenderer::PdfRenderer(int num_threads, bool* should_quit_pointer, fz_context* context_to_clone) : context_to_clone(context_to_clone),
 pixmaps_to_drop(num_threads),
@@ -26,6 +57,9 @@ should_quit_pointer(should_quit_pointer),
 num_threads(num_threads)
 {
 
+#ifdef __APPLE__
+    install_memory_pressure_source();
+#endif
     // this interval must be less than cache invalidation time
     garbage_collect_timer.setInterval(1000);
     garbage_collect_timer.start();
@@ -35,6 +69,7 @@ num_threads(num_threads)
     }
     QObject::connect(&garbage_collect_timer, &QTimer::timeout, [&]() {
         delete_old_pages();
+        collect_memory();
         });
 }
 
@@ -243,7 +278,8 @@ GLuint PdfRenderer::try_closest_rendered_page(std::wstring doc_path, int page, b
     float min_diff = 10000.0f;
     GLuint best_texture = 0;
 
-    for (const auto& cached_resp : cached_responses) {
+    RenderResponse* best_response = nullptr;
+    for (auto& cached_resp : cached_responses) {
         if (cached_resp.pending) continue;
         if ((cached_resp.request.slice_index == index) &&
             (cached_resp.request.num_h_slices == num_h_slices) &&
@@ -257,11 +293,13 @@ GLuint PdfRenderer::try_closest_rendered_page(std::wstring doc_path, int page, b
             if (diff <= min_diff) {
                 min_diff = diff;
                 best_texture = cached_resp.texture;
+                best_response = &cached_resp;
                 if (page_width) *page_width = static_cast<int>(cached_resp.width * zoom_level / cached_resp.request.zoom_level);
                 if (page_height) *page_height = static_cast<int>(cached_resp.height * zoom_level / cached_resp.request.zoom_level);
             }
         }
     }
+    if (best_response) best_response->last_access_time = QDateTime::currentMSecsSinceEpoch();
     cached_response_mutex.unlock();
     return best_texture;
 }
@@ -279,64 +317,118 @@ void PdfRenderer::delete_old_pages(bool force_all, bool invalidate_all) {
     }
 
     cached_response_mutex.lock();
-    std::vector<int> indices_to_delete;
-    unsigned int now = QDateTime::currentMSecsSinceEpoch();
-    std::vector<int> cached_response_times;
-
-    for (size_t i = 0; i < cached_responses.size(); i++) {
-        cached_response_times.push_back(now - cached_responses[i].last_access_time);
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const size_t page_limit = static_cast<size_t>(std::max(0, num_cached_pages + extra_cached_pages))
+        * static_cast<size_t>(std::max(1, NUM_V_SLICES)) * static_cast<size_t>(std::max(1, NUM_H_SLICES));
+    // This is a soft budget. Recently used slices and in-flight renders stay alive,
+    // even if the visible working set alone exceeds the budget. RGB textures may
+    // occupy four bytes per pixel in the driver; use that conservative estimate.
+    const uint64_t byte_limit = uint64_t(std::max(1, RENDER_CACHE_SIZE_MB)) * 1024 * 1024;
+    auto response_bytes = [](const RenderResponse& resp) -> uint64_t {
+        if (resp.pending || resp.width <= 0 || resp.height <= 0) return 0;
+        if (resp.texture) return uint64_t(resp.width) * uint64_t(resp.height) * 4;
+        if (resp.pixmap) return uint64_t(resp.pixmap->stride) * uint64_t(resp.pixmap->h);
+        return 0;
+    };
+    std::vector<RenderCacheEntry> entries;
+    entries.reserve(cached_responses.size());
+    for (auto& response : cached_responses) {
+        if (invalidate_all) response.invalid = true;
+        entries.push_back({response.last_access_time, response_bytes(response), response.pending});
     }
-
-    int N = (num_cached_pages + extra_cached_pages) * NUM_V_SLICES * NUM_H_SLICES;
-
-    if (invalidate_all) {
-        for (size_t i = 0; i < cached_responses.size(); i++) {
-            cached_responses[i].invalid = true;
+    if (invalidate_all || force_all) are_documents_invalidated = true;
+    auto selected = select_render_cache_evictions(entries, now, CACHE_INVALID_MILIES,
+        page_limit, byte_limit, force_all);
+    for (size_t index : selected) {
+        RenderResponse resp = cached_responses[index];
+        if (resp.texture) {
+            textures_to_delete.push_back(resp.texture);
+        } else if (resp.pixmap) {
+            std::lock_guard<std::mutex> lock(pixmap_drop_mutex[resp.thread]);
+            pixmaps_to_drop[resp.thread].push_back(resp.pixmap);
         }
-        are_documents_invalidated = true;
+        cached_responses.erase(cached_responses.begin() + index);
     }
+    cached_response_mutex.unlock();
+}
 
-    if (force_all) {
-        for (size_t i = 0; i < cached_responses.size(); i++) {
-            indices_to_delete.push_back(i);
+void PdfRenderer::delete_queued_textures() {
+    // Called by paintGL, where Qt has made a context in the shared group current.
+    if (!QOpenGLContext::currentContext() || textures_to_delete.empty()) return;
+    glDeleteTextures(static_cast<GLsizei>(textures_to_delete.size()), textures_to_delete.data());
+    textures_to_delete.clear();
+}
+
+void PdfRenderer::register_reader_widget(QOpenGLWidget* widget) {
+    reader_widgets.push_back(widget);
+}
+
+void PdfRenderer::trim_render_cache(bool hidden) {
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    std::lock_guard<std::mutex> cache_lock(cached_response_mutex);
+    for (size_t i = cached_responses.size(); i-- > 0;) {
+        const RenderResponse& resp = cached_responses[i];
+        if (resp.pending || (!hidden && now - resp.last_access_time <= CACHE_INVALID_MILIES)) continue;
+        if (resp.texture) {
+            textures_to_delete.push_back(resp.texture);
+        } else if (resp.pixmap) {
+            std::lock_guard<std::mutex> drop_lock(pixmap_drop_mutex[resp.thread]);
+            pixmaps_to_drop[resp.thread].push_back(resp.pixmap);
         }
-        are_documents_invalidated = true;
+        cached_responses.erase(cached_responses.begin() + i);
     }
-    else if (cached_response_times.size() > (size_t) N) {
-        // we never delete N most recent pages
-        // todo: make this configurable
-        std::nth_element(cached_response_times.begin(), cached_response_times.begin() + N - 1, cached_response_times.end());
+}
 
-
-        unsigned int time_threshold = now - cached_response_times[N - 1];
-
-        for (size_t i = 0; i < cached_responses.size(); i++) {
-            if ((cached_responses[i].last_access_time < time_threshold)
-                && ((now - cached_responses[i].last_access_time) > CACHE_INVALID_MILIES)) {
-                indices_to_delete.push_back(i);
+void PdfRenderer::collect_memory() {
+    // Registration happens at widget construction, including widgets not painted yet.
+    // A visible reader in any window keeps the application out of hidden mode.
+    bool has_reader = false;
+    bool any_visible = false;
+    QOpenGLWidget* context_widget = nullptr;
+    for (auto it = reader_widgets.begin(); it != reader_widgets.end();) {
+        if (!*it) { it = reader_widgets.erase(it); continue; }
+        QOpenGLWidget* widget = it->data();
+        has_reader = true;
+        if (widget->isVisible() && !widget->window()->isMinimized()) any_visible = true;
+        if (widget->isValid()) context_widget = widget;
+        ++it;
+    }
+    bool hidden = false;
+    if (has_reader && !any_visible) {
+        if (!hidden_timer.isValid()) hidden_timer.start();
+        hidden = hidden_timer.elapsed() >= 10000;
+    } else {
+        hidden_timer.invalidate();
+        hidden_store_trimmed = false;
+    }
+    bool pressure = false;
+#ifdef __APPLE__
+    pressure = memory_pressure_pending.exchange(false, std::memory_order_relaxed);
+#endif
+    if (!hidden && !pressure && textures_to_delete.empty()) return;
+    if (hidden) {
+        std::lock_guard<std::mutex> lock(pending_requests_mutex);
+        pending_render_requests.clear();
+    }
+    if (hidden || pressure) trim_render_cache(hidden);
+    if (pressure || (hidden && !hidden_store_trimmed)) {
+        // Cloned contexts share a store protected by MuPDF's allocation lock.
+        fz_empty_store(context_to_clone);
+        if (hidden) hidden_store_trimmed = true;
+    }
+    if (context_widget && !textures_to_delete.empty()) {
+        // Do not replace a context owned by an outer Qt paint or nested event loop.
+        QOpenGLContext* current = QOpenGLContext::currentContext();
+        if (current) {
+            if (QOpenGLContext::areSharing(current, context_widget->context())) delete_queued_textures();
+        } else {
+            context_widget->makeCurrent();
+            if (QOpenGLContext::currentContext() == context_widget->context()) {
+                delete_queued_textures();
+                context_widget->doneCurrent();
             }
         }
     }
-
-    // We erase from back to front so that erasing one element does not change
-    // the index of other elements
-    for (int j = indices_to_delete.size() - 1; j >= 0; j--) {
-        int index_to_delete = indices_to_delete[j];
-        RenderResponse resp = cached_responses[index_to_delete];
-
-        pixmap_drop_mutex[resp.thread].lock();
-        if (resp.texture == 0) {
-            pixmaps_to_drop[resp.thread].push_back(resp.pixmap);
-        }
-        pixmap_drop_mutex[resp.thread].unlock();
-
-        if (resp.texture != 0) {
-            glDeleteTextures(1, &resp.texture);
-        }
-
-        cached_responses.erase(cached_responses.begin() + index_to_delete);
-    }
-    cached_response_mutex.unlock();
 }
 
 void PdfRenderer::run_search(int thread_index)
@@ -567,11 +659,15 @@ void PdfRenderer::run(int thread_index) {
         thread_busy_status[thread_index] = true;
 
         if (!is_already_rendered) {
-
+            fz_pixmap* rendered_pixmap = nullptr;
+            fz_page* page = nullptr;
+            fz_device* draw_device = nullptr;
+            fz_var(rendered_pixmap);
+            fz_var(page);
+            fz_var(draw_device);
             fz_try(mupdf_context) {
                 fz_matrix transform_matrix = fz_pre_scale(fz_identity, req.zoom_level * req.display_scale, req.zoom_level * req.display_scale);
                 fz_document* doc = get_document_with_path(thread_index, mupdf_context, req.path);
-                fz_pixmap* rendered_pixmap = nullptr;
 
                 //if (AUTO_EMBED_ANNOTATIONS) {
                 //	fz_page* page = fz_load_page(mupdf_context, doc, req.page);
@@ -584,13 +680,12 @@ void PdfRenderer::run(int thread_index) {
                         rendered_pixmap = fz_new_pixmap_from_page_number(mupdf_context, doc, req.page, transform_matrix, fz_device_rgb(mupdf_context), 0);
                     }
                     else {
-                        fz_page* page = fz_load_page(mupdf_context, doc, req.page);
+                        page = fz_load_page(mupdf_context, doc, req.page);
                         rendered_pixmap = fz_new_pixmap_from_page_contents(mupdf_context, page, transform_matrix, fz_device_rgb(mupdf_context), 0);
-                        fz_drop_page(mupdf_context, page);
                     }
                 }
                 else {
-                    fz_page* page = fz_load_page(mupdf_context, doc, req.page);
+                    page = fz_load_page(mupdf_context, doc, req.page);
                     fz_rect rect = fz_bound_page(mupdf_context, page);
 
                     fz_irect bbox = get_index_irect(rect, req.slice_index, transform_matrix, req.num_h_slices, req.num_v_slices);
@@ -598,7 +693,7 @@ void PdfRenderer::run(int thread_index) {
                     rendered_pixmap = fz_new_pixmap_with_bbox(mupdf_context, fz_device_rgb(mupdf_context), bbox, nullptr, 0); // todo: use alpha
 
                     fz_clear_pixmap_with_value(mupdf_context, rendered_pixmap, 0xFF);
-                    fz_device* draw_device = fz_new_draw_device(mupdf_context, transform_matrix, rendered_pixmap);
+                    draw_device = fz_new_draw_device(mupdf_context, transform_matrix, rendered_pixmap);
 
                     if (req.should_render_annotations) {
                         fz_run_page(mupdf_context, page, draw_device, fz_identity, nullptr); // todo: use cookie to report progress
@@ -608,8 +703,6 @@ void PdfRenderer::run(int thread_index) {
                     }
 
                     fz_close_device(mupdf_context, draw_device);
-                    fz_drop_device(mupdf_context, draw_device);
-                    fz_drop_page(mupdf_context, page);
 
                 }
 
@@ -631,14 +724,21 @@ void PdfRenderer::run(int thread_index) {
                     cached_responses[index].width = rendered_pixmap->w;
                     cached_responses[index].height = rendered_pixmap->h;
                     cached_responses[index].pending = false;
+                    rendered_pixmap = nullptr; // Ownership transferred to the cache.
                 }
-
                 cached_response_mutex.unlock();
-
                 emit render_advance();
-
+            }
+            fz_always(mupdf_context) {
+                fz_drop_device(mupdf_context, draw_device);
+                fz_drop_page(mupdf_context, page);
+                fz_drop_pixmap(mupdf_context, rendered_pixmap);
             }
             fz_catch(mupdf_context) {
+                // A failed request must not remain pending and block retries forever.
+                std::lock_guard<std::mutex> lock(cached_response_mutex);
+                int index = get_pending_response_index_with_thread_index(req, thread_index);
+                if (index >= 0) cached_responses.erase(cached_responses.begin() + index);
                 std::cerr << "Error: could not render page" << std::endl;
             }
         }
