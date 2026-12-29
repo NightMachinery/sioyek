@@ -24,9 +24,12 @@ cd mupdf
 make HAVE_GLUT=no XLIBS="-L${LIBRARY_PATH}" -j$MAKE_PARALLEL
 cd ..
 
-sed -Ei '' "s/QMAKE_MACOSX_DEPLOYMENT_TARGET.=.[0-9]+/QMAKE_MACOSX_DEPLOYMENT_TARGET = $(sw_vers -productVersion | cut -d. -f1)/" pdf_viewer_build_config.pro
-
 qmake_opts=()
+# Older Qt 6 headers use __yield without including its declaration when newer
+# Apple Clang reports it as a builtin. Include the ARM intrinsic header first.
+if [[ "$(uname -m)" == arm64 ]]; then
+    qmake_opts+=("QMAKE_CXXFLAGS+=-include arm_acle.h")
+fi
 if test -n "${SIOYEK_NIGHT_P}" ; then
     qmake_opts+=("DEFINES+=NIGHT_P")
 fi

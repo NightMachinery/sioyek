@@ -21,6 +21,9 @@ SIOYEK_BUILD_INCREMENTAL_P=y SIOYEK_NIGHT_P=y MAKE_PARALLEL=8 ./build_mac.sh
 - A full build takes several minutes; an incremental one after touching
   `ui.h` still recompiles most of `pdf_viewer/` because that header is
   included almost everywhere.
+- On Apple Silicon the build includes `arm_acle.h` before Qt headers, which
+  keeps older Qt 6 releases compatible with newer Apple Clang versions. The
+  deployment target remains the minimum version in `pdf_viewer_build_config.pro`.
 - The result is `build/sioyek.app`. Bundle resources (`prefs.config`,
   `keys.config`, shaders, tutorial) live in `Contents/Resources`.
 
