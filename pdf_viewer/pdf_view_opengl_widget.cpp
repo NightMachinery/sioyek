@@ -1385,6 +1385,8 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
         double height = doc()->get_page_height(page);
         double zoom = document_view->get_zoom_level();
         if (width <= 0 || height <= 0) return false;
+        // Preloads currently use raw zoom, while render_page may use same-width zoom.
+        if (render_slice_grid(width, height, zoom, devicePixelRatioF()).oversized) return false;
         if (SAME_WIDTH && document_view->same_width_mode_first_page_width) {
             zoom *= document_view->same_width_mode_first_page_width.value() / width;
         }
