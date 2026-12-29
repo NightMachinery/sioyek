@@ -1,3 +1,4 @@
+#include "render_slice_policy.h"
 //#include <Windows.h>
 #include <cwctype>
 
@@ -3148,14 +3149,10 @@ fz_irect get_index_irect(fz_rect original, int index, fz_matrix transform, int n
     int vi = index / num_h_slices;
     int hi = index % num_h_slices;
 
-    int slice_width = (rounded.x1 - rounded.x0) / num_h_slices;
-    int slice_height = (rounded.y1 - rounded.y0) / num_v_slices;
-
-    int x0 = hi * slice_width;
-    int y0 = vi * slice_height;
-
-    int x1 = (hi == (num_h_slices - 1)) ? rounded.x1 : (hi + 1) * slice_width;
-    int y1 = (vi == (num_v_slices - 1)) ? rounded.y1 : (vi + 1) * slice_height;
+    int x0 = render_slice_edge(rounded.x0, rounded.x1, hi, num_h_slices);
+    int y0 = render_slice_edge(rounded.y0, rounded.y1, vi, num_v_slices);
+    int x1 = render_slice_edge(rounded.x0, rounded.x1, hi + 1, num_h_slices);
+    int y1 = render_slice_edge(rounded.y0, rounded.y1, vi + 1, num_v_slices);
 
     fz_irect res;
     res.x0 = x0;

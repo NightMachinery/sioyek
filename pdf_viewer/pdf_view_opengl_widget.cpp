@@ -12,6 +12,7 @@
 #include "document.h"
 #include "document_view.h"
 #include "pdf_renderer.h"
+#include "render_slice_policy.h"
 #include "config.h"
 #include "utils.h"
 
@@ -205,37 +206,26 @@ void generate_bezier_with_endpoints_and_velocity(
 
 }
 
-bool num_slices_for_page_rect(PagelessDocumentRect page_rect, int* h_slices, int* v_slices) {
-    /*
-    determines the number of vertical/horizontal slices when rendering
-    normally we don't use slicing when SLICED_RENDERING is false, unless
-    there is a giant page which would crash the application if we tried rendering
-    it as a single page
-    returns true if we are using sliced rendering
-    */
-    if (page_rect.y1 > 2000.0) {
-        *v_slices = static_cast<int>(page_rect.y1 / 500.0f);
-        if (SLICED_RENDERING) {
-            *h_slices = NUM_H_SLICES;
+bool num_slices_for_page_rect(PagelessDocumentRect page_rect, float zoom, float display_scale,
+    int rotation, int* h_slices, int* v_slices) {
+    // Existing optional slicing and giant-page behavior remain the baseline.
+    int h = SLICED_RENDERING ? NUM_H_SLICES : 1;
+    int v = SLICED_RENDERING ? NUM_V_SLICES : 1;
+    if (page_rect.y1 > 2000.0f) {
+        if (page_rect.y1 / 500.0f > MAX_RENDER_GRID_AXIS) {
+            *h_slices = *v_slices = 0;
             return true;
         }
-        else {
-            *h_slices = 1;
-            return true;
-        }
+        v = static_cast<int>(page_rect.y1 / 500.0f);
     }
-    else {
-        if (SLICED_RENDERING) {
-            *h_slices = NUM_H_SLICES;
-            *v_slices = NUM_V_SLICES;
-            return true;
-        }
-        else {
-            *h_slices = 1;
-            *v_slices = 1;
-            return false;
-        }
-    }
+    double width = page_rect.x1 - page_rect.x0;
+    double height = page_rect.y1 - page_rect.y0;
+    // Document dimensions are swapped on quarter turns; MuPDF renders unrotated tiles.
+    if (rotation % 2) std::swap(width, height);
+    RenderSliceGrid grid = render_slice_grid(width, height, zoom, display_scale, h, v);
+    *h_slices = grid.columns;
+    *v_slices = grid.rows;
+    return grid.oversized || SLICED_RENDERING || page_rect.y1 > 2000.0f;
 }
 
 std::string read_file_contents(const Path& path) {
@@ -1028,11 +1018,13 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
         zoom_level *= factor;
     }
 
-    bool is_sliced = num_slices_for_page_rect(page_rect, &nh, &nv);
+    bool is_sliced = num_slices_for_page_rect(page_rect, zoom_level, devicePixelRatioF(), rotation_index, &nh, &nv);
+    if (nh <= 0 || nv <= 0) return;
 
     for (int i = 0; i < nh * nv; i++) {
-        int v_index = i / nh;
-        int h_index = i % nh;
+        auto position = rotated_slice_position(i % nh, i / nh, nh, nv, rotation_index);
+        int h_index = position.column;
+        int v_index = position.row;
 
         int rendered_width = -1;
         int rendered_height = -1;
@@ -1051,7 +1043,8 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
         slice_document_rect.x1 = slice_document_width;
         slice_document_rect.y0 = 0;
         slice_document_rect.y1 = slice_document_height;
-        slice_document_rect = get_index_rect(slice_document_rect, i, nh, nv);
+        slice_document_rect = get_index_rect(slice_document_rect,
+            v_index * position.columns + h_index, position.columns, position.rows);
 
         NormalizedWindowRect slice_window_rect = in_overview ? 
             document_to_overview_rect(DocumentRect(slice_document_rect, page_number)) :
@@ -1086,12 +1079,11 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
 
 
         // when rotating, we swap nv and nh 
-        int nh_ = nh;
-        int nv_ = nv;
+        int nh_ = position.columns;
+        int nv_ = position.rows;
 
         if (rotation_index % 2 == 1) {
             std::swap(rendered_width, rendered_height);
-            std::swap(nh_, nv_);
         }
 
         float page_vertices[4 * 2];
@@ -1132,18 +1124,6 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
 
         if (is_sliced) {
 
-            if (rotation_index == 1) {
-                std::swap(h_index, v_index);
-                h_index = nv - h_index - 1;
-            }
-            else if (rotation_index == 2) {
-                v_index = nv - v_index - 1;
-            }
-            else if (rotation_index == 3) {
-                std::swap(h_index, v_index);
-            }
-
-
             page_rect = { h_index * slice_width,
                 v_index * slice_height,
                 (h_index + 1) * slice_width,
@@ -1151,17 +1131,10 @@ void PdfViewOpenGLWidget::render_page(int page_number, bool in_overview, ColorPa
             };
 
             WindowRect page_irect;
-            page_irect.x0 = ((full_page_irect.x1 - full_page_irect.x0) / nh_) * h_index;
-            page_irect.x1 = ((full_page_irect.x1 - full_page_irect.x0) / nh_) * (h_index + 1);
-            if (h_index == (nh_ - 1)) {
-                page_irect.x1 = full_page_irect.x1;
-            }
-
-            page_irect.y0 = ((full_page_irect.y1 - full_page_irect.y0) / nv_) * v_index;
-            page_irect.y1 = ((full_page_irect.y1 - full_page_irect.y0) / nv_) * (v_index + 1);
-            if (v_index == (nv_ - 1)) {
-                page_irect.y1 = full_page_irect.y1;
-            }
+            page_irect.x0 = render_slice_edge(0, full_page_irect.x1 - full_page_irect.x0, h_index, nh_);
+            page_irect.x1 = render_slice_edge(0, full_page_irect.x1 - full_page_irect.x0, h_index + 1, nh_);
+            page_irect.y0 = render_slice_edge(0, full_page_irect.y1 - full_page_irect.y0, v_index, nv_);
+            page_irect.y1 = render_slice_edge(0, full_page_irect.y1 - full_page_irect.y0, v_index + 1, nv_);
 
             float w = full_page_rect.x1 - full_page_rect.x0;
             float h = full_page_rect.y1 - full_page_rect.y0;
@@ -1407,6 +1380,16 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
     // show a blank page first: in presentation mode for every document, and in normal mode for
     // beamer decks (beamer_slides_opinionated_fixes). these are requested before the
     // visible pages because the render threads serve the most recent request first
+    auto preload_fits = [&](int page) {
+        double width = doc()->get_page_width(page);
+        double height = doc()->get_page_height(page);
+        double zoom = document_view->get_zoom_level();
+        if (width <= 0 || height <= 0) return false;
+        if (SAME_WIDTH && document_view->same_width_mode_first_page_width) {
+            zoom *= document_view->same_width_mode_first_page_width.value() / width;
+        }
+        return !render_slice_grid(width, height, zoom, devicePixelRatioF()).oversized;
+    };
     int num_preloaded_link_targets = 0;
     if (document_view->is_presentation_mode() || (BEAMER_SLIDES_OPINIONATED_FIXES && doc()->is_beamer_slides())) {
         std::vector<int> source_pages = visible_pages;
@@ -1425,12 +1408,14 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
         }
 
         for (int target_page : target_pages) {
+            if (!preload_fits(target_page)) continue;
+            ++num_preloaded_link_targets;
             int nh = 1;
             int nv = 1;
             bool is_sliced = false;
             if (!document_view->is_presentation_mode()) {
                 PagelessDocumentRect page_rect({ 0, 0, doc()->get_page_width(target_page), doc()->get_page_height(target_page) });
-                is_sliced = num_slices_for_page_rect(page_rect, &nh, &nv);
+                is_sliced = num_slices_for_page_rect(page_rect, document_view->get_zoom_level(), devicePixelRatioF(), rotation_index, &nh, &nv);
             }
             for (int k = 0; k < nh * nv; k++) {
                 pdf_renderer->find_rendered_page(
@@ -1446,7 +1431,6 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
                     nullptr);
             }
         }
-        num_preloaded_link_targets = target_pages.size();
     }
     pdf_renderer->set_extra_cached_pages(num_preloaded_link_targets);
 
@@ -1457,7 +1441,7 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
 
             for (int i = 0; i < NUM_PRERENDERED_NEXT_SLIDES; i++) {
 
-                if ((presentation_page_number + i + 1) < doc()->num_pages()) {
+                if ((presentation_page_number + i + 1) < doc()->num_pages() && preload_fits(presentation_page_number + i + 1)) {
                     pdf_renderer->find_rendered_page(document_view->get_document()->get_path(),
                         presentation_page_number + i + 1,
                         document_view->get_document()->should_render_pdf_annotations(),
@@ -1472,7 +1456,7 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
             }
             for (int i = 0; i < NUM_PRERENDERED_PREV_SLIDES; i++) {
 
-                if ((presentation_page_number - i - 1) >= 0) {
+                if ((presentation_page_number - i - 1) >= 0 && preload_fits(presentation_page_number - i - 1)) {
                     pdf_renderer->find_rendered_page(document_view->get_document()->get_path(),
                         presentation_page_number - i - 1,
                         document_view->get_document()->should_render_pdf_annotations(),
@@ -1526,14 +1510,14 @@ void PdfViewOpenGLWidget::my_render(QPainter* painter) {
             int num_pages = document_view->get_document()->num_pages();
             int max_page = visible_pages[visible_pages.size() - 1];
             for (int i = 0; i < (PRERENDERED_PAGE_COUNT + 1); i++) {
-                if (max_page + i < num_pages) {
+                if (max_page + i < num_pages && preload_fits(max_page + i)) {
                     float page_width = document_view->get_document()->get_page_width(max_page + i);
                     float page_height = document_view->get_document()->get_page_height(max_page + i);
                     PagelessDocumentRect page_rect({ 0, 0, page_width, page_height });
                     int nh, nv;
                     // an unsliced page is requested with index -1 (see render_page), with index 0
                     // the prerendered page was never the one that got displayed
-                    bool is_sliced = num_slices_for_page_rect(page_rect, &nh, &nv);
+                    bool is_sliced = num_slices_for_page_rect(page_rect, document_view->get_zoom_level(), devicePixelRatioF(), rotation_index, &nh, &nv);
 
                     for (int k = 0; k < nh * nv; k++) {
                         pdf_renderer->find_rendered_page(

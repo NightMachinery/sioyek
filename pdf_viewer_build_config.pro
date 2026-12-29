@@ -89,6 +89,8 @@ HEADERS += pdf_viewer/book.h \
            pdf_viewer/input.h \
            pdf_viewer/main_widget.h \
            pdf_viewer/pdf_renderer.h \
+           pdf_viewer/render_cache_policy.h \
+           pdf_viewer/render_slice_policy.h \
            pdf_viewer/pdf_view_opengl_widget.h \
            pdf_viewer/checksum.h \
            pdf_viewer/new_file_checker.h \
