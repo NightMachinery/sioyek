@@ -95,6 +95,7 @@ class PdfRenderer : public QObject {
 
     std::mutex opened_documents_mutex;
     std::mutex pending_requests_mutex;
+    std::condition_variable render_requested;
     std::mutex search_request_mutex;
     std::mutex cached_response_mutex;
     std::vector<std::mutex> pixmap_drop_mutex;

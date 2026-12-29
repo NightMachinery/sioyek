@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <atomic>
+#include <chrono>
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
 #include <malloc/malloc.h>
@@ -133,6 +134,7 @@ void PdfRenderer::add_request(std::wstring document_path, int page, bool should_
             pending_render_requests.erase(pending_render_requests.begin());
         }
         pending_requests_mutex.unlock();
+        if (should_add) render_requested.notify_one();
     }
     else {
         std::wcout << "Error: could not find documnet" << std::endl;
@@ -644,10 +646,10 @@ void PdfRenderer::run(int thread_index) {
     std::uint64_t seen_generation = 0;
 
     while (!(*should_quit_pointer)) {
-        pending_requests_mutex.lock();
-
-        while (pending_render_requests.size() == 0) {
-            pending_requests_mutex.unlock();
+        std::unique_lock<std::mutex> queue_lock(pending_requests_mutex);
+        while (pending_render_requests.empty()) {
+            thread_busy_status[thread_index] = false;
+            queue_lock.unlock();
             refresh_worker_documents(thread_index, mupdf_context, seen_generation);
             cached_response_mutex.lock();
             for (int i = 0; i < cached_responses.size(); i++) {
@@ -657,11 +659,14 @@ void PdfRenderer::run(int thread_index) {
             }
             cached_response_mutex.unlock();
             delete_old_pixmaps(thread_index, mupdf_context);
-            if (*should_quit_pointer) break;
+            if (*should_quit_pointer) return;
 
-            thread_busy_status[thread_index] = false;
-            sleep_ms(100);
-            pending_requests_mutex.lock();
+            // Wake on new work. Keep the idle timeout for deferred pixmap
+            // drops, document invalidation and shutdown.
+            queue_lock.lock();
+            render_requested.wait_for(queue_lock, std::chrono::milliseconds(100),
+                [&] { return !pending_render_requests.empty() || *should_quit_pointer; });
+            if (*should_quit_pointer) return;
         }
         if (*should_quit_pointer) break;
         //cout << "worker thread running ... pending requests: " << pending_render_requests.size() << endl;
@@ -694,8 +699,8 @@ void PdfRenderer::run(int thread_index) {
 
         cached_response_mutex.unlock();
         pending_render_requests.pop_back();
-        pending_requests_mutex.unlock();
         thread_busy_status[thread_index] = true;
+        queue_lock.unlock();
 
         if (!is_already_rendered) {
             fz_pixmap* rendered_pixmap = nullptr;
@@ -826,6 +831,7 @@ bool PdfRenderer::is_search_busy() {
 
 }
 bool PdfRenderer::is_busy() {
+    std::lock_guard<std::mutex> queue_lock(pending_requests_mutex);
     for (int i = 0; i < num_threads; i++) {
         if (thread_busy_status[i]) {
             return true;
